@@ -35,6 +35,7 @@
 #include "core/fxcodec/jpeg/jpegmodule.h"
 #include "core/fxcodec/jpx/cjpx_decoder.h"
 #include "core/fxcodec/scanlinedecoder.h"
+#include "core/fxcrt/byteorder.h"
 #include "core/fxcrt/check.h"
 #include "core/fxcrt/check_op.h"
 #include "core/fxcrt/compiler_specific.h"
@@ -171,6 +172,14 @@ bool CPDF_DIB::ContinueInternal() {
       return false;
     }
     mask_buf_ = DataVector<uint8_t>(pitch.value());
+  }
+  // A non-default Decode array sends each pixel through the scalar ICC
+  // transform. Cache exact samples only on large images, where the 512 KiB
+  // table costs less than a sixth of the equivalent decoded BGR bitmap.
+  if (!default_decode_ && bpc_ == 8 && components_ == 4 &&
+      family_ == CPDF_ColorSpace::Family::kICCBased &&
+      static_cast<uint64_t>(GetWidth()) * GetHeight() >= 1024 * 1024) {
+    color_cache_.resize(1u << kColorCacheBits);
   }
   SetPitch(pitch.value());
   return true;
@@ -963,10 +972,25 @@ void CPDF_DIB::TranslateScanline24bpp(
   std::vector<float> color_values(std::max(components_, 16u));
   FX_RGB_STRUCT<float> rgb = {};
   uint64_t src_bit_pos = 0;
-  uint64_t src_byte_pos = 0;
+  size_t src_byte_pos = 0;
   size_t dest_byte_pos = 0;
   const bool bpp8 = bpc_ == 8;
   for (int column = 0; column < GetWidth(); column++) {
+    CachedColor* entry = nullptr;
+    uint32_t key = 0;
+    if (!color_cache_.empty()) {
+      key = fxcrt::GetUInt32LSBFirst(
+          src_scan.subspan(src_byte_pos).first<4>());
+      // Multiplicative hashing selects a slot. A collision is always a miss.
+      entry = &color_cache_[(key * 2654435769u) >> (32 - kColorCacheBits)];
+      if (entry->valid && entry->key == key) {
+        dest_scan[dest_byte_pos++] = entry->bgr[0];
+        dest_scan[dest_byte_pos++] = entry->bgr[1];
+        dest_scan[dest_byte_pos++] = entry->bgr[2];
+        src_byte_pos += 4;
+        continue;
+      }
+    }
     for (uint32_t color = 0; color < components_; color++) {
       if (bpp8) {
         uint8_t data = src_scan[src_byte_pos++];
@@ -993,6 +1017,12 @@ void CPDF_DIB::TranslateScanline24bpp(
     dest_scan[dest_byte_pos] = static_cast<uint8_t>(B * 255);
     dest_scan[dest_byte_pos + 1] = static_cast<uint8_t>(G * 255);
     dest_scan[dest_byte_pos + 2] = static_cast<uint8_t>(R * 255);
+    if (entry) {
+      *entry = {key,
+                {dest_scan[dest_byte_pos], dest_scan[dest_byte_pos + 1],
+                 dest_scan[dest_byte_pos + 2]},
+                true};
+    }
     dest_byte_pos += 3;
   }
 }
@@ -1224,7 +1254,8 @@ bool CPDF_DIB::SkipToScanline(int line, PauseIndicatorIface* pPause) const {
 }
 
 size_t CPDF_DIB::GetEstimatedImageMemoryBurden() const {
-  return cached_bitmap_ ? cached_bitmap_->GetEstimatedImageMemoryBurden() : 0;
+  return color_cache_.capacity() * sizeof(CachedColor) +
+         (cached_bitmap_ ? cached_bitmap_->GetEstimatedImageMemoryBurden() : 0);
 }
 
 bool CPDF_DIB::TransMask() const {

@@ -128,6 +128,14 @@ class CPDF_DIB final : public CFX_DIBBase {
   bool has_mask_ = false;
   bool std_cs_ = false;
   std::vector<DIB_COMP_DATA> comp_data_;
+  // Samples are meaningful only within this image's Decode array and profile.
+  static constexpr int kColorCacheBits = 16;
+  struct CachedColor {
+    uint32_t key;
+    uint8_t bgr[3];
+    bool valid;
+  };
+  mutable std::vector<CachedColor> color_cache_;
   mutable DataVector<uint8_t> line_buf_;
   mutable DataVector<uint8_t> mask_buf_;
   RetainPtr<CFX_DIBitmap> cached_bitmap_;
